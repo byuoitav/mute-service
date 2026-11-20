@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -16,9 +17,18 @@ type RoomStateManager struct {
 	AvApiAddress       string
 	RoomState          *AVState
 	AudioPriorityCache map[string]string
+	// User choices are independent of mute state reported by hardware or auto-mute.
+	MasterMuted map[string]bool
+	UserMuted   map[string]bool
 }
 
 func (rm *RoomStateManager) HandleEvent(event events.Event) {
+	if IsMuteIntentEvent(event) {
+		if err := rm.handleMuteIntent(event); err != nil {
+			rm.Log.Error("failed to apply mute intent", slog.Any("error", err))
+		}
+		return
+	}
 	if event.Key == "power" {
 		rm.Log.Debug("power event")
 		if event.Value == "standby" && rm.checkPower() {
@@ -41,7 +51,12 @@ func (rm *RoomStateManager) HandleEvent(event events.Event) {
 					slog.Bool("muted", mutedStatus))
 				disp.Muted = mutedStatus
 
-				rm.ResolveRoom()
+				// Hardware unmute reports can precede their master/mix setting
+				// event. Record the state without reapplying the old explicit mute;
+				// that setting event will trigger the final policy evaluation.
+				if !mutedStatus && !rm.MasterMuted[disp.Name] && !rm.UserMuted[disp.Name] {
+					rm.resolveRoom()
+				}
 			}
 		case "input":
 			rm.Log.Debug("input event")
@@ -51,46 +66,86 @@ func (rm *RoomStateManager) HandleEvent(event events.Event) {
 					slog.String("input", event.Value))
 				disp.Input = event.Value
 
-				rm.ResolveRoom()
-			}
-		case "user-interaction":
-			rm.Log.Debug("master mute pressed")
-			if event.Value == "master volume mute on display page" {
-				for i := range rm.RoomState.AudioDevices {
-					rm.RoomState.AudioDevices[i].Muted = true
-				}
-
-				rm.Log.Debug("parsing room id")
-				bldg, room, err := parseRoomID(rm.RoomID)
-				if err != nil {
-					rm.Log.Error("failed to parse room id", slog.Any("error", err))
-					return
-				}
-
-				rm.Log.Debug("sending updated room state to av-api")
-				if err := updateAVState("http://"+rm.AvApiAddress+"/buildings/"+bldg+"/rooms/"+room, rm.RoomState, rm.Log); err != nil {
-					rm.Log.Error("failed to update room state on av-api")
-					return
-				}
-
-				rm.Log.Debug("room state updated", slog.Any("state", rm.RoomState))
-			} else if event.Value == "master volume set on display page" {
-				rm.Log.Debug("master volume changed, resolving room muting")
-
-				rm.Log.Debug("parsing room id")
-				bldg, room, err := parseRoomID(rm.RoomID)
-				if err != nil {
-					rm.Log.Error("failed to parse room id", slog.Any("error", err))
-					return
-				}
-
-				rm.Log.Debug("resending room state to av-api")
-				if err := updateAVState("http://"+rm.AvApiAddress+"/buildings/"+bldg+"/rooms/"+room, rm.RoomState, rm.Log); err != nil {
-					rm.Log.Error("failed to update room state on av-api")
-					return
-				}
+				rm.resolveRoom()
 			}
 		}
+	}
+}
+
+// IsMuteIntentEvent recognizes successful UI commands, rather than button-click
+// telemetry (which can precede a failed request). Keep the legacy mute event.
+func IsMuteIntentEvent(event events.Event) bool {
+	return event.Key == "master-mute" || event.Key == "mix-mute" ||
+		(event.Key == "user-interaction" && event.Value == "master volume mute on display page")
+}
+
+func (rm *RoomStateManager) handleMuteIntent(event events.Event) error {
+	muted := true
+	if event.Key != "user-interaction" {
+		var err error
+		muted, err = strconv.ParseBool(event.Value)
+		if err != nil {
+			return fmt.Errorf("invalid mute intent: %w", err)
+		}
+	}
+	if rm.MasterMuted == nil {
+		rm.MasterMuted = make(map[string]bool)
+	}
+	if rm.UserMuted == nil {
+		rm.UserMuted = make(map[string]bool)
+	}
+	if rm.AudioPriorityCache == nil {
+		rm.AudioPriorityCache = make(map[string]string)
+	}
+	if event.Key == "mix-mute" {
+		// Independent microphones and devices outside this room are not managed.
+		id := strings.TrimPrefix(event.TargetDevice.DeviceID, rm.RoomID+"-")
+		device := rm.findDisplay(id)
+		if device == nil {
+			return nil
+		}
+		rm.UserMuted[id] = muted
+		if !muted {
+			rm.AudioPriorityCache[device.Input] = id
+		}
+	} else {
+		var names []string
+		if event.Key == "user-interaction" {
+			// The legacy master mute interaction applied to the whole room.
+			for _, device := range rm.RoomState.AudioDevices {
+				names = append(names, device.Name)
+			}
+		} else {
+			var scope struct {
+				AudioDevices *[]string `json:"audioDevices"`
+			}
+			body, err := json.Marshal(event.Data)
+			if err != nil {
+				return err
+			}
+			if err := json.Unmarshal(body, &scope); err != nil {
+				return err
+			}
+			if scope.AudioDevices == nil {
+				return fmt.Errorf("master mute event is missing audioDevices")
+			}
+			names = *scope.AudioDevices
+		}
+		for _, name := range names {
+			if rm.findDisplay(name) != nil {
+				rm.MasterMuted[name] = muted
+			}
+		}
+	}
+	if rm.checkPower() {
+		return rm.ResolveRoom()
+	}
+	return nil
+}
+
+func (rm *RoomStateManager) resolveRoom() {
+	if err := rm.ResolveRoom(); err != nil {
+		rm.Log.Error("failed to resolve room muting", slog.Any("error", err))
 	}
 }
 
@@ -114,6 +169,8 @@ func (rm *RoomStateManager) powerOn() {
 
 func (rm *RoomStateManager) powerOff() {
 	rm.Log.Debug("power off")
+	rm.MasterMuted = nil
+	rm.UserMuted = nil
 	for i := range rm.RoomState.AudioDevices {
 		rm.RoomState.AudioDevices[i].Power = "standby"
 		rm.RoomState.AudioDevices[i].Muted = false
@@ -181,6 +238,13 @@ func (rm *RoomStateManager) InitializeRoomState() error {
 }
 
 func (rm *RoomStateManager) ResolveRoom() error {
+	if rm.AudioPriorityCache == nil {
+		rm.AudioPriorityCache = make(map[string]string)
+	}
+	previous := make(map[string]bool)
+	for _, device := range rm.RoomState.AudioDevices {
+		previous[device.Name] = device.Muted
+	}
 	rm.Log.Debug("current room state", slog.Any("state", rm.RoomState))
 	rm.Log.Debug("grouping displays with similar inputs")
 	displayGroups := groupDisplays(rm.RoomState)
@@ -188,6 +252,15 @@ func (rm *RoomStateManager) ResolveRoom() error {
 
 	rm.Log.Debug("muting duplicates across all display groups")
 	for input, group := range displayGroups {
+		var eligible []string
+		for _, name := range group {
+			if rm.MasterMuted[name] || rm.UserMuted[name] {
+				rm.findDisplay(name).Muted = true
+			} else {
+				eligible = append(eligible, name)
+			}
+		}
+		group = eligible
 		if len(group) >= 2 {
 			rm.muteDuplicateDisplays(input, group, rm.RoomState)
 		} else if len(group) == 1 {
@@ -197,6 +270,15 @@ func (rm *RoomStateManager) ResolveRoom() error {
 		}
 	}
 	rm.Log.Debug("room state after muting duplicates", slog.Any("state", rm.RoomState))
+	var changes []AudioDevice
+	for _, device := range rm.RoomState.AudioDevices {
+		if device.Muted != previous[device.Name] {
+			changes = append(changes, device)
+		}
+	}
+	if len(changes) == 0 {
+		return nil
+	}
 
 	rm.Log.Debug("parsing room id")
 	bldg, room, err := parseRoomID(rm.RoomID)
@@ -206,7 +288,11 @@ func (rm *RoomStateManager) ResolveRoom() error {
 	}
 
 	rm.Log.Debug("sending updated room state to av-api")
-	if err := updateAVState("http://"+rm.AvApiAddress+"/buildings/"+bldg+"/rooms/"+room, rm.RoomState, rm.Log); err != nil {
+	if err := updateAVState("http://"+rm.AvApiAddress+"/buildings/"+bldg+"/rooms/"+room, &AVState{AudioDevices: changes}, rm.Log); err != nil {
+		// Keep observed state on failure so the next event can retry the changes.
+		for i := range rm.RoomState.AudioDevices {
+			rm.RoomState.AudioDevices[i].Muted = previous[rm.RoomState.AudioDevices[i].Name]
+		}
 		rm.Log.Error("failed to update room state on av-api")
 		return err
 	}

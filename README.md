@@ -7,7 +7,7 @@ This service monitors room events from the event hub and automatically manages a
 The mute service:
 
 1. Connects to the event hub and subscribes to room events for a specific device
-2. Monitors for `muted`, `input`, `power`, and `user-interaction` events
+2. Monitors for `muted`, `input`, `power`, `master-mute`, and `mix-mute` events, plus the legacy master-mute interaction
 3. Tracks the current state of all audio devices in the room via the AV API
 4. When multiple displays share the same input source, automatically mutes all but one display
 5. Uses an intelligent priority system to determine which display should remain unmuted:
@@ -16,6 +16,23 @@ The mute service:
 6. Maintains audio priority cache to remember user preferences across input changes
 
 The service ensures only one audio output is active per input source, preventing echo and audio conflicts in multi-display rooms. It also respects room configuration settings and can be disabled for rooms that don't require auto-muting.
+
+## User mute choices
+
+Master mute and individual mix mute are stored separately from observed hardware mute state. Automatic output selection excludes explicitly muted outputs; master unmute preserves individual mix mutes. An explicit mix unmute selects that display as the preferred output for its input, subject to master mute. Volume events do not change mute choices or send mute commands. A hardware `muted: true` report alone does not trigger an unmute.
+
+When an output with a recorded master or individual mute reports `muted: false`, the service records the physical state and waits for the existing mute-setting event before evaluating that unmute. This avoids re-muting an output in the interval before its setting event arrives. Unmute reports for outputs without an explicit mute still trigger duplicate-output suppression. Input changes and explicit setting events continue enforcing the recorded mute choices. If a setting event never arrives, the unmute report alone does not immediately reassert the old mute policy.
+
+Cherry publishes these events after a successful API request:
+
+- `master-mute`: boolean string value, with `data: {"preset":"Displays","audioDevices":["D1","D2"]}`. Only named outputs are affected. Missing scope is rejected rather than applied to other presets.
+- `mix-mute`: boolean string value targeting the actual device ID (for example `ITB-1108-D2`), with the preset name in `data`. Independent microphones are not managed by this service.
+
+The legacy `user-interaction` value `master volume mute on display page` still mutes the whole room. The old volume interaction is ignored.
+
+Mute choices are held in memory and cleared at room power-off or service restart. Deploy this service with the corresponding Cherry event changes and the AV API volume-only fix, then reload the touchpanels. Older Cherry clients omit the scope needed for master-mute handling.
+
+Run regression tests with `go test ./...`.
 
 ## Required Flags
 
@@ -63,7 +80,9 @@ The service listens for and responds to these event types from the event hub:
 -   **muted** - When a display's mute status changes
 -   **input** - When a display's input source changes
 -   **power** - When a display's power state changes (on/standby)
--   **user-interaction** - Special events like "master volume mute on display page"
+-   **master-mute** - Successful master mute/unmute with the preset's output scope
+-   **mix-mute** - Successful per-device mute/unmute
+-   **user-interaction** - Legacy "master volume mute on display page" only
 
 ## Room Configuration
 

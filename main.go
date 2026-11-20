@@ -294,7 +294,7 @@ func startHTTPServer(port string, logLevel *slog.LevelVar) {
 }
 
 func checkEvent(event events.Event) bool {
-	return event.Key == "muted" || event.Key == "input" || event.Key == "power" || event.Value == "master volume mute on display page" || event.Value == "master volume set on display page"
+	return event.Key == "muted" || event.Key == "input" || event.Key == "power" || state.IsMuteIntentEvent(event)
 }
 
 func cancelConditions(dbAddress, dbUser, dbPass, deviceID string) (bool, error) {
